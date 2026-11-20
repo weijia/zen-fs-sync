@@ -158,9 +158,12 @@ export class SyncPair {
 
       result.durationMs = Date.now() - startTime;
       this.lastResult = result;
-      // 文件级失败也记入 lastError（干净同步不清除，保持"最后错误"语义）
+      // 文件级失败也记入 lastError（干净同步不清除，保持"最后错误"语义）。
+      // 消息里带上失败文件路径：只报警后端文案（如 “Gitee API 400: …”）无法定位是哪个文件。
       if (result.errors && result.errors.length > 0) {
-        this.lastError = { message: result.errors[0].message, timestamp: result.timestamp };
+        const first = result.errors[0];
+        const where = first.path ? `${first.path}: ` : '';
+        this.lastError = { message: where + first.message, timestamp: result.timestamp };
       }
       this.totalSyncs++;
       // 有轮询定时器则保持 Watching，否则回到 Idle
