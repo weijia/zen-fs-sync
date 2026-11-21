@@ -164,6 +164,10 @@ export class SyncPair {
         const first = result.errors[0];
         const where = first.path ? `${first.path}: ` : '';
         this.lastError = { message: where + first.message, timestamp: result.timestamp };
+      } else if (this.lastError) {
+        // 本轮干净同步：清掉上一轮的错误。否则历史错误会一直挂在 UI 上，
+        // 看起来像“每次连接都报错”，而实际网络请求已经全部成功。
+        this.lastError = undefined;
       }
       this.totalSyncs++;
       // 有轮询定时器则保持 Watching，否则回到 Idle
