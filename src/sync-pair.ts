@@ -95,7 +95,8 @@ export class SyncPair {
       postSyncHook: options.postSyncHook,
     };
 
-    // 检测器：watch 模式用增量，手动模式用全量
+    // 检测器：watch 与手动 sync() 共用同一个增量检测器。
+    // （历史上「手动模式用全量」的分支已移除；FullDetector 仍导出但包内无实例化。）
     this.detector = new IncrementalDetector();
     this.resolver = new DefaultConflictResolver();
 
@@ -158,8 +159,8 @@ export class SyncPair {
 
       result.durationMs = Date.now() - startTime;
       this.lastResult = result;
-      // 文件级失败也记入 lastError（干净同步不清除，保持"最后错误"语义）。
-      // 消息里带上失败文件路径：只报警后端文案（如 “Gitee API 400: …”）无法定位是哪个文件。
+      // 文件级失败记入 lastError（本轮干净时清除，见下面的 else 分支）。
+      // 消息里带上失败文件路径：只报后端文案（如 “Gitee API 400: …”）无法定位是哪个文件。
       if (result.errors && result.errors.length > 0) {
         const first = result.errors[0];
         const where = first.path ? `${first.path}: ` : '';
