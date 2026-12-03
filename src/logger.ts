@@ -42,6 +42,7 @@ export function setDebug(value: boolean | string): void {
     setDebugEnabled(`${MODULE_PREFIX}:sync`, value);
     setDebugEnabled(`${MODULE_PREFIX}:detector`, value);
     setDebugEnabled(`${MODULE_PREFIX}:strategy`, value);
+    setDebugEnabled(`${MODULE_PREFIX}:mtime`, value);
   }
 }
 

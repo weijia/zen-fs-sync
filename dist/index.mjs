@@ -52,6 +52,7 @@ function setDebug(value) {
     setDebugEnabled(`${MODULE_PREFIX}:sync`, value);
     setDebugEnabled(`${MODULE_PREFIX}:detector`, value);
     setDebugEnabled(`${MODULE_PREFIX}:strategy`, value);
+    setDebugEnabled(`${MODULE_PREFIX}:mtime`, value);
   }
 }
 function isDebugEnabled() {
@@ -316,6 +317,10 @@ var DefaultConflictResolver = class {
 
 // src/sync-pair.ts
 var log3 = createLogger("sync");
+var logMtime = createLogger("mtime");
+function fmtMtime(ms) {
+  return Number.isFinite(ms) ? `${ms}@${new Date(ms).toISOString()}` : String(ms);
+}
 var SyncPair = class {
   constructor(source, target, options = {}, syncRoot = "/") {
     this.syncRoot = syncRoot;
@@ -412,7 +417,11 @@ var SyncPair = class {
       result.durationMs = Date.now() - startTime;
       this.lastResult = result;
       if (result.errors && result.errors.length > 0) {
-        this.lastError = { message: result.errors[0].message, timestamp: result.timestamp };
+        const first = result.errors[0];
+        const where = first.path ? `${first.path}: ` : "";
+        this.lastError = { message: where + first.message, timestamp: result.timestamp };
+      } else if (this.lastError) {
+        this.lastError = void 0;
       }
       this.totalSyncs++;
       this.state = this.pollTimers.length > 0 ? "watching" /* Watching */ : "idle" /* Idle */;
@@ -728,6 +737,8 @@ var SyncPair = class {
     let filesUpdated = 0;
     let filesDeleted = 0;
     let filesSkipped = 0;
+    let comparedSame = 0;
+    let comparedDiff = 0;
     const conflicts = [];
     const changes = [];
     const errors = [];
@@ -797,8 +808,11 @@ var SyncPair = class {
         }
       } else if (srcEntry && tgtEntry) {
         if (srcEntry.mtimeMs === tgtEntry.mtimeMs && srcEntry.size === tgtEntry.size) {
+          comparedSame++;
           continue;
         }
+        comparedDiff++;
+        logMtime(`[compare] ${path} src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} dMtime=${srcEntry.mtimeMs - tgtEntry.mtimeMs}ms srcSize=${srcEntry.size} tgtSize=${tgtEntry.size} sameMtime=${srcEntry.mtimeMs === tgtEntry.mtimeMs} sameSize=${srcEntry.size === tgtEntry.size}`);
         if (srcEntry.mtimeMs !== tgtEntry.mtimeMs) {
           const fullPath = resolvePath(this.root, path);
           let srcContent;
@@ -815,6 +829,7 @@ var SyncPair = class {
           if (srcContent === tgtContent) {
             const oldestMtime = Math.min(srcEntry.mtimeMs, tgtEntry.mtimeMs);
             const keptOn = srcEntry.mtimeMs <= tgtEntry.mtimeMs ? "src" : "tgt";
+            logMtime(`[decision] NORMALIZE ${path} sameContent=true src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} \u2192 ${fmtMtime(oldestMtime)} kept=${keptOn} bytes=${srcContent.length}`);
             await this.normalizeMtimeBoth(path, srcContent, oldestMtime);
             filesSkipped++;
             log3(`[zen-fs-sync] MTIME NORMALIZE ${path} \u2192 mtime=${oldestMtime} (content identical; src=${srcEntry.mtimeMs} tgt=${tgtEntry.mtimeMs}; kept=oldest(${keptOn}); real mtime stored in sidecar .${path}.mtime)`);
@@ -823,6 +838,7 @@ var SyncPair = class {
             const fromFs = newerIsSource ? this.source : this.target;
             const toFs = newerIsSource ? this.target : this.source;
             const fromLabel = newerIsSource ? "source\u2192target" : "target\u2192source";
+            logMtime(`[decision] NEWER_WINS ${path} winner=${newerIsSource ? "src" : "tgt"} src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} dMtime=${srcEntry.mtimeMs - tgtEntry.mtimeMs}ms srcSize=${srcEntry.size} tgtSize=${tgtEntry.size}`);
             try {
               const wrote = await this.copyFile(fromFs, toFs, path);
               if (wrote) {
@@ -866,6 +882,7 @@ var SyncPair = class {
     }
     const durationMs = Date.now() - startTime;
     log3(`[zen-fs-sync] syncBidirectional END pairId=${this.pairId} +${filesCreated}/~${filesUpdated}/-${filesDeleted} ${durationMs}ms`);
+    logMtime(`[cycle] END pairId=${this.pairId} compared=${comparedSame + comparedDiff} identical=${comparedSame} differing=${comparedDiff} created=${filesCreated} updated=${filesUpdated} deleted=${filesDeleted} skipped=${filesSkipped} ${durationMs}ms`);
     return {
       pairId: this.pairId,
       direction: "bi-directional" /* BiDirectional */,
@@ -912,10 +929,13 @@ var SyncPair = class {
   }
   async copyFile(from, to, relPath) {
     const fullPath = resolvePath(this.root, relPath);
+    const dirLabel = to === this.target ? "source\u2192target" : "target\u2192source";
+    const fromLabel = from === this.source ? "source" : "target";
     const srcContent = await from.readFile(fullPath, "utf-8");
     try {
       const tgtContent = await to.readFile(fullPath, "utf-8");
       if (srcContent === tgtContent) {
+        logMtime(`[write] SKIP content-identical ${dirLabel} ${relPath} bytes=${srcContent.length}`);
         return false;
       }
     } catch {
@@ -923,13 +943,17 @@ var SyncPair = class {
     await ensureDir(to, fullPath.substring(0, fullPath.lastIndexOf("/")));
     if (to.writeFileWithMtime) {
       let srcMtimeMs = Date.now();
+      let mtimeOrigin = "now(stat-failed)";
       try {
         const srcStat = await from.stat(fullPath);
         srcMtimeMs = srcStat.mtimeMs;
+        mtimeOrigin = `${fromLabel}.stat`;
       } catch {
       }
+      logMtime(`[write] ${dirLabel} ${relPath} bytes=${srcContent.length} mtime=${fmtMtime(srcMtimeMs)} origin=${mtimeOrigin}`);
       await to.writeFileWithMtime(fullPath, srcContent, srcMtimeMs);
     } else {
+      logMtime(`[write] ${dirLabel} ${relPath} bytes=${srcContent.length} mtime=implicit(Date.now) via=writeFile`);
       await to.writeFile(fullPath, srcContent);
     }
     return true;
@@ -964,12 +988,20 @@ var SyncPair = class {
    */
   async normalizeMtimeBoth(relPath, content, mtimeMs) {
     const fullPath = resolvePath(this.root, relPath);
+    const sides = [];
     if (this.source.writeFileWithMtime) {
       await this.source.writeFileWithMtime(fullPath, content, mtimeMs);
+      sides.push("source");
+    } else {
+      sides.push("source:skip(no writeFileWithMtime)");
     }
     if (this.target.writeFileWithMtime) {
       await this.target.writeFileWithMtime(fullPath, content, mtimeMs);
+      sides.push("target");
+    } else {
+      sides.push("target:skip(no writeFileWithMtime)");
     }
+    logMtime(`[write] NORMALIZE ${relPath} mtime=${fmtMtime(mtimeMs)} bytes=${content.length} wrote=${sides.join("+")}`);
   }
   /**
    * 本地变更回调（由实现了 onChange 的后端在 writeFile/unlink 后触发）。

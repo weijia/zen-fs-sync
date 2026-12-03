@@ -42,6 +42,17 @@ import { createLogger } from './logger';
 
 const log = createLogger('sync');
 
+/**
+ * mtime 专用日志（开关：localStorage `debug:zen-fs-sync:mtime`）。
+ * 只记录两类信息：① 比较时两侧的 mtime/size 与判定结果；② 真正写入时携带的 mtime。
+ */
+const logMtime = createLogger('mtime');
+
+/** 渲染成 `1796298565123@2026-12-03T11:49:25.123Z`，可与 commit message 里的 mtime 逐位对齐。 */
+function fmtMtime(ms: number): string {
+  return Number.isFinite(ms) ? `${ms}@${new Date(ms).toISOString()}` : String(ms);
+}
+
 export class SyncPair {
   readonly pairId: string;
   readonly source: SyncableFS;
@@ -556,6 +567,8 @@ export class SyncPair {
     let filesUpdated = 0;
     let filesDeleted = 0;
     let filesSkipped = 0;
+    let comparedSame = 0;
+    let comparedDiff = 0;
     const conflicts: ConflictEntry[] = [];
     const changes: ChangeEntry[] = [];
     const errors: SyncFileError[] = [];
@@ -641,8 +654,13 @@ export class SyncPair {
       } else if (srcEntry && tgtEntry) {
         // Both have it — compare mtime
         if (srcEntry.mtimeMs === tgtEntry.mtimeMs && srcEntry.size === tgtEntry.size) {
+          comparedSame++;
           continue; // Identical
         }
+        comparedDiff++;
+        logMtime(`[compare] ${path} src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} `
+          + `dMtime=${srcEntry.mtimeMs - tgtEntry.mtimeMs}ms srcSize=${srcEntry.size} tgtSize=${tgtEntry.size} `
+          + `sameMtime=${srcEntry.mtimeMs === tgtEntry.mtimeMs} sameSize=${srcEntry.size === tgtEntry.size}`);
 
         if (srcEntry.mtimeMs !== tgtEntry.mtimeMs) {
           // mtime differs — compare content before deciding action
@@ -668,6 +686,8 @@ export class SyncPair {
             // reads mtime from that sidecar, so the value seen by sync IS oldestMtime.
             const oldestMtime = Math.min(srcEntry.mtimeMs, tgtEntry.mtimeMs);
             const keptOn = srcEntry.mtimeMs <= tgtEntry.mtimeMs ? 'src' : 'tgt';
+            logMtime(`[decision] NORMALIZE ${path} sameContent=true src=${fmtMtime(srcEntry.mtimeMs)} `
+              + `tgt=${fmtMtime(tgtEntry.mtimeMs)} → ${fmtMtime(oldestMtime)} kept=${keptOn} bytes=${srcContent.length}`);
             await this.normalizeMtimeBoth(path, srcContent, oldestMtime);
             filesSkipped++;
             log(`[zen-fs-sync] MTIME NORMALIZE ${path} → mtime=${oldestMtime} ` +
@@ -679,6 +699,9 @@ export class SyncPair {
             const fromFs = newerIsSource ? this.source : this.target;
             const toFs = newerIsSource ? this.target : this.source;
             const fromLabel = newerIsSource ? 'source→target' : 'target→source';
+            logMtime(`[decision] NEWER_WINS ${path} winner=${newerIsSource ? 'src' : 'tgt'} `
+              + `src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} `
+              + `dMtime=${srcEntry.mtimeMs - tgtEntry.mtimeMs}ms srcSize=${srcEntry.size} tgtSize=${tgtEntry.size}`);
             try {
               const wrote = await this.copyFile(fromFs, toFs, path);
               if (wrote) {
@@ -721,6 +744,8 @@ export class SyncPair {
 
     const durationMs = Date.now() - startTime;
     log(`[zen-fs-sync] syncBidirectional END pairId=${this.pairId} +${filesCreated}/~${filesUpdated}/-${filesDeleted} ${durationMs}ms`);
+    logMtime(`[cycle] END pairId=${this.pairId} compared=${comparedSame + comparedDiff} identical=${comparedSame} `
+      + `differing=${comparedDiff} created=${filesCreated} updated=${filesUpdated} deleted=${filesDeleted} skipped=${filesSkipped} ${durationMs}ms`);
 
     return {
       pairId: this.pairId,
@@ -775,11 +800,14 @@ export class SyncPair {
 
   private async copyFile(from: SyncableFS, to: SyncableFS, relPath: string): Promise<boolean> {
     const fullPath = resolvePath(this.root, relPath);
+    const dirLabel = to === this.target ? 'source→target' : 'target→source';
+    const fromLabel = from === this.source ? 'source' : 'target';
     const srcContent = await from.readFile(fullPath, 'utf-8');
     // Content comparison: skip write if target already has identical content
     try {
       const tgtContent = await to.readFile(fullPath, 'utf-8');
       if (srcContent === tgtContent) {
+        logMtime(`[write] SKIP content-identical ${dirLabel} ${relPath} bytes=${srcContent.length}`);
         return false; // no write needed
       }
     } catch {
@@ -791,14 +819,18 @@ export class SyncPair {
     // (commit time) differs from the actual file modification time.
     if (to.writeFileWithMtime) {
       let srcMtimeMs = Date.now();
+      let mtimeOrigin = 'now(stat-failed)';
       try {
         const srcStat = await from.stat(fullPath);
         srcMtimeMs = srcStat.mtimeMs;
+        mtimeOrigin = `${fromLabel}.stat`;
       } catch {
         // stat failed — fall back to current time
       }
+      logMtime(`[write] ${dirLabel} ${relPath} bytes=${srcContent.length} mtime=${fmtMtime(srcMtimeMs)} origin=${mtimeOrigin}`);
       await to.writeFileWithMtime(fullPath, srcContent, srcMtimeMs);
     } else {
+      logMtime(`[write] ${dirLabel} ${relPath} bytes=${srcContent.length} mtime=implicit(Date.now) via=writeFile`);
       await to.writeFile(fullPath, srcContent);
     }
     return true; // wrote
@@ -835,12 +867,20 @@ export class SyncPair {
    */
   private async normalizeMtimeBoth(relPath: string, content: string, mtimeMs: number): Promise<void> {
     const fullPath = resolvePath(this.root, relPath);
+    const sides: string[] = [];
     if (this.source.writeFileWithMtime) {
       await this.source.writeFileWithMtime(fullPath, content, mtimeMs);
+      sides.push('source');
+    } else {
+      sides.push('source:skip(no writeFileWithMtime)');
     }
     if (this.target.writeFileWithMtime) {
       await this.target.writeFileWithMtime(fullPath, content, mtimeMs);
+      sides.push('target');
+    } else {
+      sides.push('target:skip(no writeFileWithMtime)');
     }
+    logMtime(`[write] NORMALIZE ${relPath} mtime=${fmtMtime(mtimeMs)} bytes=${content.length} wrote=${sides.join('+')}`);
   }
 
   /**
