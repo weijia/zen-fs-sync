@@ -788,6 +788,7 @@ var SyncPair = class {
             log3(`[zen-fs-sync] DELETE (src deleted) target ${path}`);
             log3(`[SYNC-TRACE] bidirectional DELETE (src deleted) \u2192 target.unlink(${fullPath}) \u2014 NO exists() check before unlink`);
             await this.target.unlink(fullPath);
+            this.baseHashes.delete(path);
             filesDeleted++;
             changes.push({ path, type: "deleted" /* Deleted */, targetSnapshot: tgtEntry });
           } catch (err) {
@@ -818,6 +819,7 @@ var SyncPair = class {
             log3(`[zen-fs-sync] DELETE (tgt deleted) source ${path}`);
             log3(`[SYNC-TRACE] bidirectional DELETE (tgt deleted) \u2192 source.unlink(${fullPath}) \u2014 NO exists() check before unlink`);
             await this.source.unlink(fullPath);
+            this.baseHashes.delete(path);
             filesDeleted++;
             changes.push({ path, type: "deleted" /* Deleted */, sourceSnapshot: srcEntry });
           } catch (err) {
@@ -848,70 +850,73 @@ var SyncPair = class {
         }
         comparedDiff++;
         logMtime(`[compare] ${path} src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} dMtime=${srcEntry.mtimeMs - tgtEntry.mtimeMs}ms srcSize=${srcEntry.size} tgtSize=${tgtEntry.size} sameMtime=${srcEntry.mtimeMs === tgtEntry.mtimeMs} sameSize=${srcEntry.size === tgtEntry.size}`);
-        if (srcEntry.mtimeMs !== tgtEntry.mtimeMs) {
-          const fullPath = resolvePath(this.root, path);
-          let srcContent;
-          let tgtContent;
-          try {
-            srcContent = await this.source.readFile(fullPath, "utf-8");
-            tgtContent = await this.target.readFile(fullPath, "utf-8");
-          } catch (err) {
-            log3(`[zen-fs-sync] CONTENT READ FAIL ${path}:`, err);
-            errors.push({ path, message: err instanceof Error ? err.message : String(err) });
+        const fullPath = resolvePath(this.root, path);
+        let srcContent;
+        let tgtContent;
+        try {
+          srcContent = await this.source.readFile(fullPath, "utf-8");
+          tgtContent = await this.target.readFile(fullPath, "utf-8");
+        } catch (err) {
+          log3(`[zen-fs-sync] CONTENT READ FAIL ${path}:`, err);
+          errors.push({ path, message: err instanceof Error ? err.message : String(err) });
+          filesSkipped++;
+          continue;
+        }
+        if (srcContent === tgtContent) {
+          if (srcEntry.mtimeMs === tgtEntry.mtimeMs) {
             filesSkipped++;
             continue;
           }
-          if (srcContent === tgtContent) {
-            const oldestMtime = Math.min(srcEntry.mtimeMs, tgtEntry.mtimeMs);
-            const keptOn = srcEntry.mtimeMs <= tgtEntry.mtimeMs ? "src" : "tgt";
-            logMtime(`[decision] NORMALIZE ${path} sameContent=true src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} \u2192 ${fmtMtime(oldestMtime)} kept=${keptOn} bytes=${srcContent.length}`);
-            await this.normalizeMtimeBoth(path, srcContent, oldestMtime);
-            filesSkipped++;
-            log3(`[zen-fs-sync] MTIME NORMALIZE ${path} \u2192 mtime=${oldestMtime} (content identical; src=${srcEntry.mtimeMs} tgt=${tgtEntry.mtimeMs}; kept=oldest(${keptOn}); real mtime stored in sidecar .${path}.mtime)`);
-          } else {
-            const newerIsSource = srcEntry.mtimeMs > tgtEntry.mtimeMs;
-            const fromFs = newerIsSource ? this.source : this.target;
-            const toFs = newerIsSource ? this.target : this.source;
-            const fromLabel = newerIsSource ? "source\u2192target" : "target\u2192source";
-            logMtime(`[decision] NEWER_WINS ${path} winner=${newerIsSource ? "src" : "tgt"} src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} dMtime=${srcEntry.mtimeMs - tgtEntry.mtimeMs}ms srcSize=${srcEntry.size} tgtSize=${tgtEntry.size}`);
-            try {
-              const wrote = await this.copyFile(fromFs, toFs, path);
-              if (wrote) {
-                filesUpdated++;
-                changes.push({ path, type: "modified" /* Modified */, sourceSnapshot: newerIsSource ? srcEntry : tgtEntry, targetSnapshot: newerIsSource ? tgtEntry : srcEntry });
-                log3(`[zen-fs-sync] UPDATE ${fromLabel} ${path} (mtime=${newerIsSource ? srcEntry.mtimeMs : tgtEntry.mtimeMs} > ${newerIsSource ? tgtEntry.mtimeMs : srcEntry.mtimeMs})`);
-              } else {
-                filesSkipped++;
-              }
-            } catch (err) {
-              log3(`[zen-fs-sync] UPDATE FAIL ${fromLabel} ${path}:`, err);
-              errors.push({ path, message: err instanceof Error ? err.message : String(err) });
-              filesSkipped++;
-            }
-          }
-        } else {
-          const srcContent = await this.source.readFile(resolvePath(this.root, path), "utf-8");
-          const tgtContent = await this.target.readFile(resolvePath(this.root, path), "utf-8");
-          if (srcContent === tgtContent) {
-            continue;
-          }
-          const resolved = await this.resolver.resolve(
+          const oldestMtime = Math.min(srcEntry.mtimeMs, tgtEntry.mtimeMs);
+          const keptOn = srcEntry.mtimeMs <= tgtEntry.mtimeMs ? "src" : "tgt";
+          logMtime(`[decision] NORMALIZE ${path} sameContent=true src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} \u2192 ${fmtMtime(oldestMtime)} kept=${keptOn} bytes=${srcContent.length}`);
+          await this.normalizeMtimeBoth(path, srcContent, oldestMtime);
+          filesSkipped++;
+          log3(`[zen-fs-sync] MTIME NORMALIZE ${path} \u2192 mtime=${oldestMtime} (content identical; src=${srcEntry.mtimeMs} tgt=${tgtEntry.mtimeMs}; kept=oldest(${keptOn}); real mtime stored in sidecar .${path}.mtime)`);
+          continue;
+        }
+        const baseHash = this.baseHashes.get(path);
+        const srcSideChanged = baseHash !== void 0 && this.hashContent(srcContent) !== baseHash;
+        const tgtSideChanged = baseHash !== void 0 && this.hashContent(tgtContent) !== baseHash;
+        if (srcSideChanged && tgtSideChanged) {
+          logMtime(`[decision] DIVERGED ${path} bothSidesChanged=true src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} srcSize=${srcEntry.size} tgtSize=${tgtEntry.size}`);
+          const strategy = await this.recordConflict(path, srcContent, tgtContent, srcEntry, tgtEntry, conflicts);
+          filesUpdated++;
+          changes.push({
             path,
-            srcContent,
-            tgtContent,
-            this.options.conflictStrategy
-          );
-          conflicts.push({
-            path,
-            sourceContent: srcContent,
-            targetContent: tgtContent,
-            resolvedWith: resolved.strategy,
-            mergedContent: resolved.strategy === "merge" /* Merge */ ? resolved.content : void 0
+            type: "modified" /* Modified */,
+            sourceSnapshot: { ...srcEntry, mtimeMs: Date.now() },
+            targetSnapshot: tgtEntry
           });
-          await this.writeFileBoth(path, resolved.content);
+          log3(`[zen-fs-sync] CONFLICT ${path} resolved=${strategy}`);
+          continue;
+        }
+        const onlyOneSideChanged = baseHash !== void 0 && srcSideChanged !== tgtSideChanged;
+        if (!onlyOneSideChanged && srcEntry.mtimeMs === tgtEntry.mtimeMs) {
+          const strategy = await this.recordConflict(path, srcContent, tgtContent, srcEntry, tgtEntry, conflicts);
           filesUpdated++;
           changes.push({ path, type: "modified" /* Modified */, sourceSnapshot: { ...srcEntry, mtimeMs: Date.now() }, targetSnapshot: srcEntry });
-          log3(`[zen-fs-sync] CONFLICT ${path} resolved=${resolved.strategy}`);
+          log3(`[zen-fs-sync] CONFLICT ${path} resolved=${strategy}`);
+          continue;
+        }
+        const newerIsSource = onlyOneSideChanged ? srcSideChanged : srcEntry.mtimeMs > tgtEntry.mtimeMs;
+        const fromFs = newerIsSource ? this.source : this.target;
+        const toFs = newerIsSource ? this.target : this.source;
+        const fromLabel = newerIsSource ? "source\u2192target" : "target\u2192source";
+        logMtime(`[decision] NEWER_WINS ${path} winner=${newerIsSource ? "src" : "tgt"} src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} dMtime=${srcEntry.mtimeMs - tgtEntry.mtimeMs}ms srcSize=${srcEntry.size} tgtSize=${tgtEntry.size}`);
+        try {
+          const wrote = await this.copyFile(fromFs, toFs, path);
+          if (wrote) {
+            filesUpdated++;
+            changes.push({ path, type: "modified" /* Modified */, sourceSnapshot: newerIsSource ? srcEntry : tgtEntry, targetSnapshot: newerIsSource ? tgtEntry : srcEntry });
+            log3(`[zen-fs-sync] UPDATE ${fromLabel} ${path} (mtime=${newerIsSource ? srcEntry.mtimeMs : tgtEntry.mtimeMs} > ${newerIsSource ? tgtEntry.mtimeMs : srcEntry.mtimeMs})`);
+          } else {
+            filesSkipped++;
+          }
+        } catch (err) {
+          log3(`[zen-fs-sync] UPDATE FAIL ${fromLabel} ${path}:`, err);
+          errors.push({ path, message: err instanceof Error ? err.message : String(err) });
+          filesSkipped++;
         }
       }
     }
@@ -962,6 +967,54 @@ var SyncPair = class {
     }
     return true;
   }
+  /**
+   * 上一次「两端内容一致」时内容指纹（相对路径 → hash）。
+   *
+   * 三路判定的基线：两端内容不同时，只有基线存在、且两侧内容都偏离基线，
+   * 才说明两端各自改过（真分叉，DESIGN §2.4 要归档）。
+   * 只用 mtime/size 判断不可靠：mtime 会被后端提交时间污染，size 相同而内容
+   * 不同的修改会漏判 —— 而漏判的后果是静默覆盖，属于数据丢失。
+   */
+  baseHashes = /* @__PURE__ */ new Map();
+  /** 内容指纹。128 位 FNV-1a（按字符码），只用于「和基线比是否变过」。 */
+  hashContent(content) {
+    let h1 = 2166136261;
+    let h2 = 16777619;
+    let h3 = 2654435769;
+    let h4 = 2246822507;
+    for (let i = 0; i < content.length; i += 1) {
+      const c = content.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 16777619);
+      h2 = Math.imul(h2 ^ c, 2246822507);
+      h3 = Math.imul(h3 ^ c, 3266489909);
+      h4 = Math.imul(h4 ^ c, 668265263);
+    }
+    const hex = (n) => (n >>> 0).toString(16).padStart(8, "0");
+    return `${content.length}:${hex(h1)}${hex(h2)}${hex(h3)}${hex(h4)}`;
+  }
+  /**
+   * 登记一次冲突并按策略落盘（两侧写同一个结果）。返回实际使用的策略，
+   * 供调用方打日志。冲突内容会随 `ConflictEntry` 交给上层归档。
+   */
+  async recordConflict(path, srcContent, tgtContent, _srcEntry, _tgtEntry, conflicts) {
+    const resolved = await this.resolver.resolve(
+      path,
+      srcContent,
+      tgtContent,
+      this.options.conflictStrategy
+    );
+    const conflict = {
+      path,
+      sourceContent: srcContent,
+      targetContent: tgtContent,
+      resolvedWith: resolved.strategy,
+      mergedContent: resolved.strategy === "merge" /* Merge */ ? resolved.content : void 0
+    };
+    conflicts.push(conflict);
+    await this.writeFileBoth(path, resolved.content);
+    this.emit({ type: "conflict", pairId: this.pairId, timestamp: Date.now(), conflict });
+    return resolved.strategy;
+  }
   async copyFile(from, to, relPath) {
     const fullPath = resolvePath(this.root, relPath);
     const dirLabel = to === this.target ? "source\u2192target" : "target\u2192source";
@@ -971,6 +1024,7 @@ var SyncPair = class {
       const tgtContent = await to.readFile(fullPath, "utf-8");
       if (srcContent === tgtContent) {
         logMtime(`[write] SKIP content-identical ${dirLabel} ${relPath} bytes=${srcContent.length}`);
+        this.baseHashes.set(relPath, this.hashContent(srcContent));
         return false;
       }
     } catch {
@@ -991,6 +1045,7 @@ var SyncPair = class {
       logMtime(`[write] ${dirLabel} ${relPath} bytes=${srcContent.length} mtime=implicit(Date.now) via=writeFile`);
       await to.writeFile(fullPath, srcContent);
     }
+    this.baseHashes.set(relPath, this.hashContent(srcContent));
     return true;
   }
   async writeFileBoth(relPath, content) {
@@ -1008,6 +1063,7 @@ var SyncPair = class {
     } else {
       await this.target.writeFile(fullPath, content);
     }
+    this.baseHashes.set(relPath, this.hashContent(content));
   }
   /**
    * Write identical content to both sides with the specified mtime.
@@ -1037,6 +1093,7 @@ var SyncPair = class {
       sides.push("target:skip(no writeFileWithMtime)");
     }
     logMtime(`[write] NORMALIZE ${relPath} mtime=${fmtMtime(mtimeMs)} bytes=${content.length} wrote=${sides.join("+")}`);
+    this.baseHashes.set(relPath, this.hashContent(content));
   }
   /**
    * 本地变更回调（由实现了 onChange 的后端在 writeFile/unlink 后触发）。

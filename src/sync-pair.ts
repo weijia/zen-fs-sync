@@ -591,6 +591,7 @@ export class SyncPair {
             log(`[zen-fs-sync] DELETE (src deleted) target ${path}`);
             log(`[SYNC-TRACE] bidirectional DELETE (src deleted) → target.unlink(${fullPath}) — NO exists() check before unlink`);
             await this.target.unlink(fullPath);
+            this.baseHashes.delete(path);
             filesDeleted++;
             changes.push({ path, type: ChangeType.Deleted, targetSnapshot: tgtEntry });
           } catch (err) {
@@ -627,6 +628,7 @@ export class SyncPair {
             log(`[zen-fs-sync] DELETE (tgt deleted) source ${path}`);
             log(`[SYNC-TRACE] bidirectional DELETE (tgt deleted) → source.unlink(${fullPath}) — NO exists() check before unlink`);
             await this.source.unlink(fullPath);
+            this.baseHashes.delete(path);
             filesDeleted++;
             changes.push({ path, type: ChangeType.Deleted, sourceSnapshot: srcEntry });
           } catch (err) {
@@ -662,82 +664,101 @@ export class SyncPair {
           + `dMtime=${srcEntry.mtimeMs - tgtEntry.mtimeMs}ms srcSize=${srcEntry.size} tgtSize=${tgtEntry.size} `
           + `sameMtime=${srcEntry.mtimeMs === tgtEntry.mtimeMs} sameSize=${srcEntry.size === tgtEntry.size}`);
 
-        if (srcEntry.mtimeMs !== tgtEntry.mtimeMs) {
-          // mtime differs — compare content before deciding action
-          const fullPath = resolvePath(this.root, path);
-          let srcContent: string;
-          let tgtContent: string;
-          try {
-            srcContent = await this.source.readFile(fullPath, 'utf-8');
-            tgtContent = await this.target.readFile(fullPath, 'utf-8');
-          } catch (err) {
-            log(`[zen-fs-sync] CONTENT READ FAIL ${path}:`, err);
-            errors.push({ path, message: err instanceof Error ? err.message : String(err) });
+        // 两端都存在但快照不一致。无论 mtime 是否相等，都先比内容再定方向
+        // —— mtime 相等只说明两个后端给了同一个时间戳（MockFS、按提交时间取
+        // mtime 的后端都会这样），不代表没人在写。
+        const fullPath = resolvePath(this.root, path);
+        let srcContent: string;
+        let tgtContent: string;
+        try {
+          srcContent = await this.source.readFile(fullPath, 'utf-8');
+          tgtContent = await this.target.readFile(fullPath, 'utf-8');
+        } catch (err) {
+          log(`[zen-fs-sync] CONTENT READ FAIL ${path}:`, err);
+          errors.push({ path, message: err instanceof Error ? err.message : String(err) });
+          filesSkipped++;
+          continue;
+        }
+
+        if (srcContent === tgtContent) {
+          if (srcEntry.mtimeMs === tgtEntry.mtimeMs) {
+            // 内容一致、mtime 也一致：快照里 size 不同只是编码/换行差异，无需动作。
             filesSkipped++;
             continue;
           }
+          // Content identical but mtime differs — normalize mtime to oldest.
+          // NOTE: the Gitee Contents API writes a commit at server "now", so the
+          // data file's git lastModified will be ~now, NOT oldestMtime. The real
+          // mtime is preserved in the sidecar `.${path}.mtime` (content=oldestMtime)
+          // and in the in-memory mtimeCache (fromSidecar:true). The next snapshot
+          // reads mtime from that sidecar, so the value seen by sync IS oldestMtime.
+          const oldestMtime = Math.min(srcEntry.mtimeMs, tgtEntry.mtimeMs);
+          const keptOn = srcEntry.mtimeMs <= tgtEntry.mtimeMs ? 'src' : 'tgt';
+          logMtime(`[decision] NORMALIZE ${path} sameContent=true src=${fmtMtime(srcEntry.mtimeMs)} `
+            + `tgt=${fmtMtime(tgtEntry.mtimeMs)} → ${fmtMtime(oldestMtime)} kept=${keptOn} bytes=${srcContent.length}`);
+          await this.normalizeMtimeBoth(path, srcContent, oldestMtime);
+          filesSkipped++;
+          log(`[zen-fs-sync] MTIME NORMALIZE ${path} → mtime=${oldestMtime} ` +
+            `(content identical; src=${srcEntry.mtimeMs} tgt=${tgtEntry.mtimeMs}; ` +
+            `kept=oldest(${keptOn}); real mtime stored in sidecar .${path}.mtime)`);
+          continue;
+        }
 
-          if (srcContent === tgtContent) {
-            // Content identical but mtime differs — normalize mtime to oldest.
-            // NOTE: the Gitee Contents API writes a commit at server "now", so the
-            // data file's git lastModified will be ~now, NOT oldestMtime. The real
-            // mtime is preserved in the sidecar `.${path}.mtime` (content=oldestMtime)
-            // and in the in-memory mtimeCache (fromSidecar:true). The next snapshot
-            // reads mtime from that sidecar, so the value seen by sync IS oldestMtime.
-            const oldestMtime = Math.min(srcEntry.mtimeMs, tgtEntry.mtimeMs);
-            const keptOn = srcEntry.mtimeMs <= tgtEntry.mtimeMs ? 'src' : 'tgt';
-            logMtime(`[decision] NORMALIZE ${path} sameContent=true src=${fmtMtime(srcEntry.mtimeMs)} `
-              + `tgt=${fmtMtime(tgtEntry.mtimeMs)} → ${fmtMtime(oldestMtime)} kept=${keptOn} bytes=${srcContent.length}`);
-            await this.normalizeMtimeBoth(path, srcContent, oldestMtime);
-            filesSkipped++;
-            log(`[zen-fs-sync] MTIME NORMALIZE ${path} → mtime=${oldestMtime} ` +
-              `(content identical; src=${srcEntry.mtimeMs} tgt=${tgtEntry.mtimeMs}; ` +
-              `kept=oldest(${keptOn}); real mtime stored in sidecar .${path}.mtime)`);
-          } else {
-            // Content differs — copy newer side to older side
-            const newerIsSource = srcEntry.mtimeMs > tgtEntry.mtimeMs;
-            const fromFs = newerIsSource ? this.source : this.target;
-            const toFs = newerIsSource ? this.target : this.source;
-            const fromLabel = newerIsSource ? 'source→target' : 'target→source';
-            logMtime(`[decision] NEWER_WINS ${path} winner=${newerIsSource ? 'src' : 'tgt'} `
-              + `src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} `
-              + `dMtime=${srcEntry.mtimeMs - tgtEntry.mtimeMs}ms srcSize=${srcEntry.size} tgtSize=${tgtEntry.size}`);
-            try {
-              const wrote = await this.copyFile(fromFs, toFs, path);
-              if (wrote) {
-                filesUpdated++;
-                changes.push({ path, type: ChangeType.Modified, sourceSnapshot: newerIsSource ? srcEntry : tgtEntry, targetSnapshot: newerIsSource ? tgtEntry : srcEntry });
-                log(`[zen-fs-sync] UPDATE ${fromLabel} ${path} (mtime=${newerIsSource ? srcEntry.mtimeMs : tgtEntry.mtimeMs} > ${newerIsSource ? tgtEntry.mtimeMs : srcEntry.mtimeMs})`);
-              } else {
-                filesSkipped++;
-              }
-            } catch (err) {
-              log(`[zen-fs-sync] UPDATE FAIL ${fromLabel} ${path}:`, err);
-              errors.push({ path, message: err instanceof Error ? err.message : String(err) });
-              filesSkipped++;
-            }
-          }
-        } else {
-          // Same mtime but different size — conflict
-          const srcContent = await this.source.readFile(resolvePath(this.root, path), 'utf-8');
-          const tgtContent = await this.target.readFile(resolvePath(this.root, path), 'utf-8');
-          if (srcContent === tgtContent) {
-            continue; // Content identical despite size mismatch (encoding?)
-          }
-          const resolved = await this.resolver.resolve(
-            path, srcContent, tgtContent, this.options.conflictStrategy,
-          );
-          conflicts.push({
+        // 内容不同 → 三路判定。基线是「上一轮两端一致时的内容指纹」：
+        //   · 两侧都偏离基线 → 真分叉，必须归档（DESIGN §2.4），不能靠 mtime 覆盖；
+        //   · 只有一侧偏离 → 另一侧只是落后，用改过的一侧覆盖；
+        //   · 没有基线（首轮就不同）→ 保持旧行为：按 mtime 较新者覆盖，
+        //     mtime 也相同才判冲突。
+        const baseHash = this.baseHashes.get(path);
+        const srcSideChanged = baseHash !== undefined && this.hashContent(srcContent) !== baseHash;
+        const tgtSideChanged = baseHash !== undefined && this.hashContent(tgtContent) !== baseHash;
+
+        if (srcSideChanged && tgtSideChanged) {
+          logMtime(`[decision] DIVERGED ${path} bothSidesChanged=true `
+            + `src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} `
+            + `srcSize=${srcEntry.size} tgtSize=${tgtEntry.size}`);
+          const strategy = await this.recordConflict(path, srcContent, tgtContent, srcEntry, tgtEntry, conflicts);
+          filesUpdated++;
+          changes.push({
             path,
-            sourceContent: srcContent,
-            targetContent: tgtContent,
-            resolvedWith: resolved.strategy,
-            mergedContent: resolved.strategy === ConflictStrategy.Merge ? resolved.content : undefined,
+            type: ChangeType.Modified,
+            sourceSnapshot: { ...srcEntry, mtimeMs: Date.now() },
+            targetSnapshot: tgtEntry,
           });
-          await this.writeFileBoth(path, resolved.content);
+          log(`[zen-fs-sync] CONFLICT ${path} resolved=${strategy}`);
+          continue;
+        }
+
+        const onlyOneSideChanged = baseHash !== undefined && srcSideChanged !== tgtSideChanged;
+        if (!onlyOneSideChanged && srcEntry.mtimeMs === tgtEntry.mtimeMs) {
+          // mtime 相同、又无法归因到某一侧 → 只能按冲突处理（保守，双方内容都留存）。
+          const strategy = await this.recordConflict(path, srcContent, tgtContent, srcEntry, tgtEntry, conflicts);
           filesUpdated++;
           changes.push({ path, type: ChangeType.Modified, sourceSnapshot: { ...srcEntry, mtimeMs: Date.now() }, targetSnapshot: srcEntry });
-          log(`[zen-fs-sync] CONFLICT ${path} resolved=${resolved.strategy}`);
+          log(`[zen-fs-sync] CONFLICT ${path} resolved=${strategy}`);
+          continue;
+        }
+
+        const newerIsSource = onlyOneSideChanged ? srcSideChanged : srcEntry.mtimeMs > tgtEntry.mtimeMs;
+        const fromFs = newerIsSource ? this.source : this.target;
+        const toFs = newerIsSource ? this.target : this.source;
+        const fromLabel = newerIsSource ? 'source→target' : 'target→source';
+        logMtime(`[decision] NEWER_WINS ${path} winner=${newerIsSource ? 'src' : 'tgt'} `
+          + `src=${fmtMtime(srcEntry.mtimeMs)} tgt=${fmtMtime(tgtEntry.mtimeMs)} `
+          + `dMtime=${srcEntry.mtimeMs - tgtEntry.mtimeMs}ms srcSize=${srcEntry.size} tgtSize=${tgtEntry.size}`);
+        try {
+          const wrote = await this.copyFile(fromFs, toFs, path);
+          if (wrote) {
+            filesUpdated++;
+            changes.push({ path, type: ChangeType.Modified, sourceSnapshot: newerIsSource ? srcEntry : tgtEntry, targetSnapshot: newerIsSource ? tgtEntry : srcEntry });
+            log(`[zen-fs-sync] UPDATE ${fromLabel} ${path} (mtime=${newerIsSource ? srcEntry.mtimeMs : tgtEntry.mtimeMs} > ${newerIsSource ? tgtEntry.mtimeMs : srcEntry.mtimeMs})`);
+          } else {
+            filesSkipped++;
+          }
+        } catch (err) {
+          log(`[zen-fs-sync] UPDATE FAIL ${fromLabel} ${path}:`, err);
+          errors.push({ path, message: err instanceof Error ? err.message : String(err) });
+          filesSkipped++;
         }
       }
     }
@@ -798,6 +819,63 @@ export class SyncPair {
     return true;
   }
 
+  /**
+   * 上一次「两端内容一致」时内容指纹（相对路径 → hash）。
+   *
+   * 三路判定的基线：两端内容不同时，只有基线存在、且两侧内容都偏离基线，
+   * 才说明两端各自改过（真分叉，DESIGN §2.4 要归档）。
+   * 只用 mtime/size 判断不可靠：mtime 会被后端提交时间污染，size 相同而内容
+   * 不同的修改会漏判 —— 而漏判的后果是静默覆盖，属于数据丢失。
+   */
+  private baseHashes = new Map<string, string>();
+
+  /** 内容指纹。128 位 FNV-1a（按字符码），只用于「和基线比是否变过」。 */
+  private hashContent(content: string): string {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    let h3 = 0x9e3779b9;
+    let h4 = 0x85ebca6b;
+    for (let i = 0; i < content.length; i += 1) {
+      const c = content.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193);
+      h2 = Math.imul(h2 ^ c, 0x85ebca6b);
+      h3 = Math.imul(h3 ^ c, 0xc2b2ae35);
+      h4 = Math.imul(h4 ^ c, 0x27d4eb2f);
+    }
+    const hex = (n: number) => (n >>> 0).toString(16).padStart(8, '0');
+    return `${content.length}:${hex(h1)}${hex(h2)}${hex(h3)}${hex(h4)}`;
+  }
+
+  /**
+   * 登记一次冲突并按策略落盘（两侧写同一个结果）。返回实际使用的策略，
+   * 供调用方打日志。冲突内容会随 `ConflictEntry` 交给上层归档。
+   */
+  private async recordConflict(
+    path: string,
+    srcContent: string,
+    tgtContent: string,
+    _srcEntry: FileSnapshot,
+    _tgtEntry: FileSnapshot,
+    conflicts: ConflictEntry[],
+  ): Promise<ConflictStrategy> {
+    const resolved = await this.resolver.resolve(
+      path, srcContent, tgtContent, this.options.conflictStrategy,
+    );
+    const conflict: ConflictEntry = {
+      path,
+      sourceContent: srcContent,
+      targetContent: tgtContent,
+      resolvedWith: resolved.strategy,
+      mergedContent: resolved.strategy === ConflictStrategy.Merge ? resolved.content : undefined,
+    };
+    conflicts.push(conflict);
+    await this.writeFileBoth(path, resolved.content);
+    // 冲突必须作为事件抛出去：上层（config）就是靠 `conflict` 事件归档两份内容，
+    // 只把条目放进 SyncResult 而不 emit，归档永远不会发生 —— 双方内容就此丢一份。
+    this.emit({ type: 'conflict', pairId: this.pairId, timestamp: Date.now(), conflict });
+    return resolved.strategy;
+  }
+
   private async copyFile(from: SyncableFS, to: SyncableFS, relPath: string): Promise<boolean> {
     const fullPath = resolvePath(this.root, relPath);
     const dirLabel = to === this.target ? 'source→target' : 'target→source';
@@ -808,6 +886,8 @@ export class SyncPair {
       const tgtContent = await to.readFile(fullPath, 'utf-8');
       if (srcContent === tgtContent) {
         logMtime(`[write] SKIP content-identical ${dirLabel} ${relPath} bytes=${srcContent.length}`);
+        // 两端已经一致 → 这就是下一轮判「谁改过」的基线。
+        this.baseHashes.set(relPath, this.hashContent(srcContent));
         return false; // no write needed
       }
     } catch {
@@ -833,6 +913,8 @@ export class SyncPair {
       logMtime(`[write] ${dirLabel} ${relPath} bytes=${srcContent.length} mtime=implicit(Date.now) via=writeFile`);
       await to.writeFile(fullPath, srcContent);
     }
+    // 写完两端一致 → 登记基线，下一轮才能判出「两端各自改过」。
+    this.baseHashes.set(relPath, this.hashContent(srcContent));
     return true; // wrote
   }
 
@@ -851,6 +933,7 @@ export class SyncPair {
     } else {
       await this.target.writeFile(fullPath, content);
     }
+    this.baseHashes.set(relPath, this.hashContent(content));
   }
 
   /**
@@ -881,6 +964,7 @@ export class SyncPair {
       sides.push('target:skip(no writeFileWithMtime)');
     }
     logMtime(`[write] NORMALIZE ${relPath} mtime=${fmtMtime(mtimeMs)} bytes=${content.length} wrote=${sides.join('+')}`);
+    this.baseHashes.set(relPath, this.hashContent(content));
   }
 
   /**

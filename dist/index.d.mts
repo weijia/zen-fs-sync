@@ -384,6 +384,22 @@ declare class SyncPair {
      * (i.e., always treat as changed on first comparison).
      */
     private snapshotsEqual;
+    /**
+     * 上一次「两端内容一致」时内容指纹（相对路径 → hash）。
+     *
+     * 三路判定的基线：两端内容不同时，只有基线存在、且两侧内容都偏离基线，
+     * 才说明两端各自改过（真分叉，DESIGN §2.4 要归档）。
+     * 只用 mtime/size 判断不可靠：mtime 会被后端提交时间污染，size 相同而内容
+     * 不同的修改会漏判 —— 而漏判的后果是静默覆盖，属于数据丢失。
+     */
+    private baseHashes;
+    /** 内容指纹。128 位 FNV-1a（按字符码），只用于「和基线比是否变过」。 */
+    private hashContent;
+    /**
+     * 登记一次冲突并按策略落盘（两侧写同一个结果）。返回实际使用的策略，
+     * 供调用方打日志。冲突内容会随 `ConflictEntry` 交给上层归档。
+     */
+    private recordConflict;
     private copyFile;
     private writeFileBoth;
     /**
